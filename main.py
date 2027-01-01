@@ -10,6 +10,8 @@ DB = os.environ.get("DB_PATH", "bot.db")
 SEARCH, SELL, WANT, MINE = "🔍 Qidirish", "📝 E'lon berish", "🔔 Menga kerak", "📋 So'rovlarim"
 CAR, HOUSE, CANCEL = "🚗 Moshina", "🏠 Uy", "❌ Bekor qilish"
 states = {}
+PANEL, STATS, PENDING = "🛠 Admin panel", "📊 Statistika", "⏳ Kutilayotganlar"
+ADD, DEL, HELP, BACK = "➕ Namunalarni qo'shish", "🗑 Namunalarni o'chirish", "📢 Kanal qo'shish", "⬅️ Orqaga"
 
 
 def run(sql, args=()):
@@ -129,8 +131,57 @@ def keyboard(*rows):
     return kb
 
 
-def menu():
-    return keyboard([SEARCH, SELL], [WANT, MINE])
+def menu(chat):
+    rows = [[SEARCH, SELL], [WANT, MINE]]
+    if chat in ADMINS:
+        rows.append([PANEL])
+    return keyboard(*rows)
+
+
+def approval(ad_id):
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"ok:{ad_id}"),
+           types.InlineKeyboardButton("❌ Rad etish", callback_data=f"no:{ad_id}"))
+    return kb
+
+
+def add_samples():
+    run("DELETE FROM ads WHERE link='NAMUNA'")
+    cars = [("Matiz", 40_000_000, 2010), ("Damas", 75_000_000, 2018), ("Nexia", 70_000_000, 2012),
+            ("Cobalt", 130_000_000, 2020), ("Gentra", 150_000_000, 2021), ("Spark", 95_000_000, 2019)]
+    houses = [(f"{n} xonali kvartira", n * 250_000_000, None) for n in range(1, 7)]
+    for kind, items in (("car", cars), ("house", houses)):
+        for title, price, year in items:
+            body = f"NAMUNA\n{title}\nNarxi: {price} so'm\nTumani: Chilonzor"
+            if year:
+                body += f"\nYili: {year}"
+            run("INSERT INTO ads(kind,title,price,cur,year,district,body,link,ok) "
+                "VALUES(?,?,?,'UZS',?,'Chilonzor',?,'NAMUNA',1)", (kind, title, price, year, body))
+
+
+def admin(chat, text):
+    kb = keyboard([STATS, PENDING], [ADD, DEL], [HELP, BACK])
+    reply = "Admin panel:"
+    if text == STATS:
+        count = lambda q: run("SELECT COUNT(*) FROM " + q)[0][0]
+        reply = (f"E'lonlar: {count('ads WHERE ok=1')}\nKutilayotgan: {count('ads WHERE ok=0')}\n"
+                 f"Kuzatuv so'rovlari: {count('subs')}")
+    elif text == PENDING:
+        rows = run("SELECT * FROM ads WHERE ok=0 LIMIT 10")
+        for ad in rows:
+            bot.send_photo(chat, ad["photo"], caption=ad["body"][:1024], reply_markup=approval(ad["id"]))
+        reply = f"{len(rows)} ta e'lon kutilmoqda."
+    elif text == ADD:
+        add_samples()
+        reply = "6 ta moshina va 6 ta uy namunasi qo'shildi."
+    elif text == DEL:
+        run("DELETE FROM ads WHERE link='NAMUNA'")
+        reply = "Namunalar o'chirildi."
+    elif text == HELP:
+        reply = ("Kanal: kanal → Administrators → Add Admin → botni tanlang.\n"
+                 "Guruh: Add Members → botni qo'shing (avval @BotFather → /setprivacy → Disable).\n"
+                 "Bot faqat shundan keyingi yangi e'lonlarni ko'radi.")
+    bot.send_message(chat, reply, reply_markup=kb)
 
 
 def questions(mode, kind):
@@ -161,7 +212,7 @@ def ask(chat):
 @bot.message_handler(commands=["start"], chat_types=["private"])
 def start(m):
     states.pop(m.chat.id, None)
-    bot.send_message(m.chat.id, "Assalomu alaykum! Kerakli tugmani bosing.", reply_markup=menu())
+    bot.send_message(m.chat.id, "Assalomu alaykum! Kerakli tugmani bosing.", reply_markup=menu(m.chat.id))
 
 
 @bot.message_handler(content_types=["text", "photo"], chat_types=["private"])
@@ -169,6 +220,11 @@ def private(m):
     chat, text = m.chat.id, (m.text or "").strip()
     if text == CANCEL:
         return start(m)
+    if text == BACK:
+        return start(m)
+    if chat in ADMINS and text in (PANEL, STATS, PENDING, ADD, DEL, HELP):
+        states.pop(chat, None)
+        return admin(chat, text)
     if text in (SEARCH, SELL, WANT):
         states[chat] = {"mode": {SEARCH: "search", SELL: "sell", WANT: "want"}[text]}
         return bot.send_message(chat, "Nima kerak?", reply_markup=keyboard([CAR, HOUSE], [CANCEL]))
@@ -228,15 +284,12 @@ def finish(chat, st):
         ad = run("INSERT INTO ads(kind,title,price,cur,year,district,body,photo,user,ok) "
                  "VALUES(?,?,?,?,?,?,?,?,?,0)", (kind, d["title"], d["price"], d["cur"],
                  d.get("year"), d["district"], body, d["photo"], chat))
-        kb = types.InlineKeyboardMarkup()
-        kb.row(types.InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"ok:{ad}"),
-               types.InlineKeyboardButton("❌ Rad etish", callback_data=f"no:{ad}"))
-        for admin in ADMINS:
+        for admin_id in ADMINS:
             try:
-                bot.send_photo(admin, d["photo"], caption=body[:1024], reply_markup=kb)
+                bot.send_photo(admin_id, d["photo"], caption=body[:1024], reply_markup=approval(ad))
             except Exception as exc:
                 print("Adminga yuborilmadi:", exc, flush=True)
-        return bot.send_message(chat, "E'lon admin tasdig'iga yuborildi.", reply_markup=menu())
+        return bot.send_message(chat, "E'lon admin tasdig'iga yuborildi.", reply_markup=menu(chat))
     s = {k: d.get(k) for k in ("title", "cur", "pmin", "pmax", "ymin", "ymax", "district")}
     s["kind"] = kind
     if st["mode"] == "want":
@@ -244,10 +297,10 @@ def finish(chat, st):
             "VALUES(?,?,?,?,?,?,?,?,?)", (chat, kind, s["title"], s["cur"], s["pmin"],
             s["pmax"], s["ymin"], s["ymax"], s["district"]))
         return bot.send_message(chat, "✅ Saqlandi. Mos e'lon chiqsa xabar beraman.",
-                                reply_markup=menu())
+                                reply_markup=menu(chat))
     found = [a for a in run("SELECT * FROM ads WHERE ok=1 ORDER BY id DESC") if matches(a, s)][:6]
     bot.send_message(chat, f"Topildi: {len(found)} ta" if found else "Hozircha mos e'lon yo'q.",
-                     reply_markup=menu())
+                     reply_markup=menu(chat))
     for ad in found:
         send_ad(chat, ad)
 
