@@ -1,9 +1,12 @@
- import os, re, html, time, sqlite3, threading, hashlib
+[1/1/2027 8:26 PM] Alisher Aka: import os, re, time, sqlite3, threading, hashlib
 import telebot
 from telebot import types
 from flask import Flask
 
-bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+if not TOKEN:
+    raise SystemExit("XATO: BOT_TOKEN muhit o'zgaruvchisi kiritilmagan.")
+bot = telebot.TeleBot(TOKEN)
 SUPER_ADMINS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", ""))}
 DB = os.environ.get("DB_PATH", "bot.db")
 
@@ -47,11 +50,13 @@ states = {}
 def run(sql, args=()):
     con = sqlite3.connect(DB, timeout=20)
     con.row_factory = sqlite3.Row
-    with con:
-        cur = con.execute(sql, args)
-        rows, last = cur.fetchall(), cur.lastrowid
-    con.close()
-    return rows if sql.lstrip().upper().startswith("SELECT") else last
+    try:
+        with con:
+            cur = con.execute(sql, args)
+            # SELECT va PRAGMA natija qaytaradi, INSERT esa yangi ID
+            return cur.fetchall() if cur.description else cur.lastrowid
+    finally:
+        con.close()
 
 
 def init_db():
@@ -82,13 +87,13 @@ def all_admins():
 CYR = dict(zip("абвгдежзийклмнопрстуфхэўқғҳ",
                "a b v g d e j z i y k l m n o p r s t u f x e o q g h".split()))
 CYR.update({"ё": "yo", "ю": "yu", "я": "ya", "ч": "ch", "ш": "sh", "ц": "s", "ъ": "", "ь": ""})
-
-
-def norm(text):
+[1/1/2027 8:26 PM] Alisher Aka: def norm(text):
     text = "".join(CYR.get(c, c) for c in (text or "").lower())
     return re.sub(r"['’‘ʻʼ`]", "", text)
-[1/1/2027 8:12 PM] Alisher Aka: def make_hash(kind, text, price=None):
-    cleaned = re.sub(r"\W+", "", norm(text))[:300]
+
+
+def make_hash(kind, text, price=None):
+    cleaned = re.sub(r"\W+", "", norm(text))[:1000]
     raw = f"{kind}|{price or ''}|{cleaned}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -98,13 +103,13 @@ def is_duplicate(h):
 
 
 def parse_source_token(token):
-    t = (token or "").strip()
+    t = (token or "").strip().rstrip("/.")
     if not t:
         return None
-    m = re.match(r"^(?:https?://)?t\.me/c/(\d+)(?:/\d+)?$", t, re.I)
+    m = re.match(r"^(?:https?://)?t\.me/c/(\d+)(?:/\d+)*$", t, re.I)
     if m:
         return (f"chat:-100{m.group(1)}", f"https://t.me/c/{m.group(1)}")
-    m = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]{3,})(?:/\d+)?$", t, re.I)
+    m = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:s/)?([A-Za-z0-9_]{3,})(?:/\d+)*$", t, re.I)
     if m:
         uname = m.group(1).lower()
         return (f"user:{uname}", f"https://t.me/{uname}")
@@ -151,52 +156,71 @@ def save_sub_sources(sub_id, sources):
 
 def to_int(text):
     digits = re.sub(r"\D", "", text or "")
-    return int(digits) if digits and len(digits) < 13 else None
+    return int(digits) if digits and len(digits) < 16 else None
 
 
-NUM = r"(\d+(?:[ .,]\d{3})*(?:[.,]\d{1,2})?)"
+# 130 000 000 | 130.000.000 | 12500 | 1,5
+NUM = r"(?<!\d)(\d{1,3}(?:[ .,]\d{3})+(?!\d)(?:[.,]\d{1,2}(?!\d))?|\d+(?:[.,]\d{1,2}(?!\d))?)"
+
+
+def parse_num(s):
+    s = s.replace(" ", "")
+    frac = 0.0
+    m = re.search(r".,$", s)
+    if m:
+        frac = float("0." + m[1])
+        s = s[:m.start()]
+    digits = re.sub(r"\D", "", s)
+    return int(digits) + frac if digits and len(digits) < 16 else None
+
+
+MULT = {"mlrd": 1_000_000_000, "milliard": 1_000_000_000, "mln": 1_000_000,
+        "million": 1_000_000, "milion": 1_000_000, "ming": 1_000}
 
 
 def parse_price(text):
-    t = norm(text)
-    m = re.search(r"\$\s*" + NUM, t) or re.search(NUM + r"\s*(?:\$|dollar|y\.?\s?e\b)", t)
-    if m:
-        return to_int(m[1]), "USD"
-    m = re.search(NUM + r"\s*(mln|million|milion)", t)
-    if m:
-        cleaned = m[1].replace(" ", "").replace(",", ".")
-        if cleaned.count(".") > 1:
-            return to_int(cleaned), "UZS"
-        try:
-            return int(float(cleaned) * 1_000_000), "UZS"
-        except ValueError:
-            return None, None
-    m = re.search(NUM + r"\s*ming\s*(?:som|sum)", t)
-    if m:
-        val = to_int(m[1])
-        return (val * 1000, "UZS") if val is not None else (None, None)
-    m = re.search(NUM + r"\s*(?:som\b|sum\b)", t)
-    if m:
-        return to_int(m[1]), "UZS"
+    t = norm(text).replace("\xa0", " ")
+    unit = r"(mlrd|milliard|mln|million|milion|ming)"
+    usd = r"(?:\$|dollar|y\.?\s?e\b)"
+    patterns = [
+        (r"\$\s*" + NUM + r"(?:\s*" + unit + r"\b)?", "USD"),
+        (NUM + r"\s*(?:" + unit + r"\s*)?" + usd, "USD"),
+        (NUM + r"\s*" + unit + r"\b", "UZS"),
+        (NUM + r"\s*()(?:som\b|sum\b)", "UZS"),
+    ]
+    for pattern, cur in patterns:
+        m = re.search(pattern, t)
+        if m:
+            value = parse_num(m[1])
+            if value is not None:
+                return int(round(value * MULT.get(m[2], 1))), cur
     return None, None
+
+
+def read_amount(text):
+    """Foydalanuvchi yozgan narx: 40000000, 40 000 000, 40 mln, 500 ming."""
+    m = re.fullmatch(r"\s*\$?\s*([\d .,]+?)\s*(mlrd|milliard|mln|million|milion|ming)?\s*(?:som|sum|\$|dollar|y\.?e\.?)?\s*",
+                     norm(text))
+    if not m:
+        return None
+    value = parse_num(m[1].strip())
+    return None if value is None else int(round(value * MULT.get(m[2], 1)))
 
 
 def parse_year(text):
     t = norm(text)
-    m = (re.search(r"\b(19[89]\d|20[0-2]\d)\s*-?\s*(?:yil|y\b|god|g\b)", t)
-         or re.search(r"(?:yili?|god)\s*[:\-]?\s*(19[89]\d|20[0-2]\d)\b", t))
+    m = (re.search(r"\b(19[89]\d|20[0-3]\d)\s*-?\s*(?:yil|y\b|god|g\b)", t)
+         or re.search(r"(?:yili?|god)\s*[:\-]?\s*(19[89]\d|20[0-3]\d)\b", t))
     return int(m[1]) if m else None
-
-
-def detect_kind(text):
+[1/1/2027 8:26 PM] Alisher Aka: def detect_kind(text):
     t = norm(text)
-    if re.search(r"kvartira|xonali|hovli|sotix|uchastka|ijara|uy", t):
+    if re.search(r"kvartira|xonali|hovli|sotix|uchastka|ijara|\buy(?:lar|i|im)?\b", t):
         return "house"
-    if re.search(r"vakansiya|ish kerak|ishchi|maosh|oylik|ofis|resume", t):
+    if re.search(r"vakansiya|ish kerak|ishga|ishchi|maosh|oylik|\bresume\b", t):
         return "job"
-    if re.search(r"yangilik|xabar|matbuot|hodisa|tv|pressa", t):
+    if re.search(r"yangilik|matbuot|hodisa|\bpressa\b|\bxabar(?:lar)?\b(?!\s*(?:ber|qil|yoz))", t):
         return "news"
-    if re.search(r"tovar|optom|ulgurji|sklad", t):
+    if re.search(r"\btovar|optom|ulgurji|sklad", t):
         return "goods"
     if re.search(r"mahsulot|maxsulot|ishlab chiqar", t):
         return "product"
@@ -210,15 +234,35 @@ def make_link(chat, msg_id):
     if cid.startswith("-100"):
         return f"https://t.me/c/{cid[4:]}/{msg_id}"
     return ""
-[1/1/2027 8:12 PM] Alisher Aka: def matches(ad, s, sub_sources_map=None):
+
+
+def web_link(ad):
+    """Faqat haqiqiy havolani qaytaradi ('NAMUNA' belgisi havola emas)."""
+    link = ad["link"] or ""
+    return link if link.startswith("http") else ""
+
+
+def place_matches(wanted, ad):
+    loc = norm(f"{ad['district'] or ''} {ad['body'] or ''}")
+    region, _, district = wanted.partition(", ")
+    short = lambda name: re.sub(r"\s+(sh|v|t)\.$", "", norm(name)).strip()
+    if district:
+        return short(district) in loc
+    names = [short(d) for d in REGIONS.get(region, [])]
+    has_district = any(re.search(r"\b" + re.escape(n), loc) for n in names)
+    if region == "Toshkent v.":
+        return has_district or bool(re.search(r"toshkent v", loc))
+    if region == "Toshkent sh.":
+        return has_district or ("toshkent" in loc and not re.search(r"toshkent v", loc))
+    return short(region) in loc or has_district
+
+
+def matches(ad, s, sub_sources_map=None):
     text = norm(f"{ad['title']} {ad['body']}")
     if s["kind"] != ad["kind"] or (s["title"] and norm(s["title"]) not in text):
         return False
-    if s["district"]:
-        loc = norm(f"{ad['district'] or ''} {ad['body'] or ''}")
-        parts = [p.strip() for p in norm(s["district"]).split(",") if p.strip()]
-        if not all(p in loc for p in parts):
-            return False
+    if s["district"] and not place_matches(s["district"], ad):
+        return False
     if s["pmin"] is not None or s["pmax"] is not None:
         if ad["price"] is None or (s["cur"] and ad["cur"] != s["cur"]):
             return False
@@ -235,27 +279,28 @@ def make_link(chat, msg_id):
             return False
     if sub_sources_map is not None:
         wanted_keys = sub_sources_map.get(s["id"], set())
-        if wanted_keys:
-            if not (wanted_keys & ad_source_keys(ad)):
-                return False
+        if wanted_keys and not (wanted_keys & ad_source_keys(ad)):
+            return False
     return True
 
 
 def send_ad(user, ad):
-    link_line = f"\n🔗 Xabar havolasi: {ad['link']}" if ad["link"] else ""
+    link = web_link(ad)
     if ad["msg"] and ad["chat"]:
         try:
             bot.forward_message(user, ad["chat"], ad["msg"])
-            if ad["link"]:
-                bot.send_message(user, f"🔗 Xabarga o'tish: {ad['link']}")
-            return
         except Exception:
             pass
-    body = (ad["body"] or "E'lon") + link_line
+        else:
+            if link:
+                bot.send_message(user, f"🔗 Xabarga o'tish: {link}")
+            return
+    body = ad["body"] or "E'lon"
+    extra = f"\n🔗 Xabar havolasi: {link}" if link else ""
     if ad["photo"]:
-        bot.send_photo(user, ad["photo"], caption=body[:1024])
+        bot.send_photo(user, ad["photo"], caption=body[:1024 - len(extra)] + extra)
     else:
-        bot.send_message(user, body[:4000])
+        bot.send_message(user, body[:4000] + extra)
 
 
 def notify(ad_id):
@@ -263,17 +308,16 @@ def notify(ad_id):
     if not rows:
         return
     ad = rows[0]
-    src_rows = run("SELECT sub_id, source_key FROM sub_sources")
     sub_sources_map = {}
-    for r in src_rows:
+    for r in run("SELECT sub_id, source_key FROM sub_sources"):
         sub_sources_map.setdefault(r["sub_id"], set()).add(r["source_key"])
-
     sent = set()
     for s in run("SELECT * FROM subs"):
         if s["user"] not in sent and s["user"] != ad["user"] and matches(ad, s, sub_sources_map):
             sent.add(s["user"])
             try:
-                src_note = f"\n🔗 Havola: {ad['link']}" if ad["link"] else ""
+[1/1/2027 8:26 PM] Alisher Aka: link = web_link(ad)
+                src_note = f"\n🔗 Havola: {link}" if link else ""
                 bot.send_message(s["user"], f"🔔 Kuzatuv so'rovingizga mos e'lon chiqdi!{src_note}")
                 send_ad(s["user"], ad)
             except Exception as exc:
@@ -292,8 +336,7 @@ def chunk_rows(items, n=2):
 
 
 def kind_keyboard():
-    labels = [v for _, v in KINDS]
-    return keyboard(*chunk_rows(labels, 2), [CANCEL])
+    return keyboard(*chunk_rows([v for _, v in KINDS], 2), [CANCEL])
 
 
 def region_keyboard(allow_all=True):
@@ -328,7 +371,7 @@ def approval(ad_id):
 
 def add_samples():
     run("DELETE FROM ads WHERE link='NAMUNA'")
-[1/1/2027 8:12 PM] Alisher Aka: samples = [
+    samples = [
         ("car", "Cobalt", 130_000_000, 2020, "Toshkent sh., Chilonzor"),
         ("house", "2 xonali kvartira", 500_000_000, None, "Farg'ona, Bag'dod"),
         ("job", "Python dasturchi", 10_000_000, None, "Toshkent sh., Yunusobod"),
@@ -360,18 +403,22 @@ def admin(chat, text):
                  f"Kuzatuv so'rovlari: {count('subs')}\nKuzatilayotgan manbalar: {count('sub_sources')}\n"
                  f"Yordamchi adminlar: {count('admins')}")
     elif text == PENDING:
-        rows = run("SELECT * FROM ads WHERE ok=0 LIMIT 10")
-        for ad in rows:
-            caption = (ad["body"] or "E'lon") + (f"\n🔗 {ad['link']}" if ad["link"] else "")
-            if ad["photo"]:
-                bot.send_photo(chat, ad["photo"], caption=caption[:1024], reply_markup=approval(ad["id"]))
-            else:
-                bot.send_message(chat, caption[:4000], reply_markup=approval(ad["id"]))
-        reply = f"{len(rows)} ta e'lon kutilmoqda."
+        total = run("SELECT COUNT(*) FROM ads WHERE ok=0")[0][0]
+        for ad in run("SELECT * FROM ads WHERE ok=0 ORDER BY id LIMIT 10"):
+            link = web_link(ad)
+            caption = (ad["body"] or "E'lon") + (f"\n🔗 {link}" if link else "")
+            try:
+                if ad["photo"]:
+                    bot.send_photo(chat, ad["photo"], caption=caption[:1024], reply_markup=approval(ad["id"]))
+                else:
+                    bot.send_message(chat, caption[:4000], reply_markup=approval(ad["id"]))
+            except Exception as exc:
+                print("Kutilayotgan e'lon yuborilmadi:", exc, flush=True)
+        reply = f"{total} ta e'lon kutilmoqda."
     elif text == ADD:
         add_samples()
         reply = "6 ta yo'nalish bo'yicha namunalar qo'shildi."
-    elif text == DEL:
+[1/1/2027 8:26 PM] Alisher Aka: elif text == DEL:
         run("DELETE FROM ads WHERE link='NAMUNA'")
         reply = "Namunalar o'chirildi."
     elif text == ADD_ADMIN:
@@ -387,8 +434,9 @@ def admin(chat, text):
                          reply_markup=kb)
         for r in rows:
             uid = r["user_id"]
-            mk = types.InlineKeyboardMarkup()
+            mk = None
             if chat in SUPER_ADMINS:
+                mk = types.InlineKeyboardMarkup()
                 mk.add(types.InlineKeyboardButton("🗑 O'chirish", callback_data=f"deladm:{uid}"))
             bot.send_message(chat, f"ID: <code>{uid}</code>", parse_mode="HTML", reply_markup=mk)
         return
@@ -405,7 +453,7 @@ def questions(mode, kind):
         "house": "Uy turi (kvartira, hovli)",
         "job": "Kasb yoki lavozim",
         "product": "Mahsulot nomi",
-[1/1/2027 8:12 PM] Alisher Aka: "goods": "Tovar nomi",
+        "goods": "Tovar nomi",
         "news": "Yangilik sarlavhasi",
     }
     name = prompts[kind]
@@ -455,19 +503,20 @@ def start(m):
 
 
 @bot.message_handler(content_types=["text", "photo"], chat_types=["private"])
-def private(m):
+[1/1/2027 8:26 PM] Alisher Aka: def private(m):
     chat, text = m.chat.id, (m.text or "").strip()
-    admins_now = all_admins()
     if text in (CANCEL, BACK):
         return start(m)
-    if chat in admins_now and text in (PANEL, STATS, PENDING, ADD, DEL, HELP, ADD_ADMIN, LIST_ADMINS):
+    if chat in all_admins() and text in (PANEL, STATS, PENDING, ADD, DEL, HELP, ADD_ADMIN, LIST_ADMINS):
         states.pop(chat, None)
         return admin(chat, text)
     if text in (SEARCH, SELL, WANT):
         states[chat] = {"mode": {SEARCH: "search", SELL: "sell", WANT: "want"}[text]}
         return bot.send_message(chat, "Nima kerak? Yo'nalishni tanlang:", reply_markup=kind_keyboard())
     if text == MINE:
+        states.pop(chat, None)
         subs = run("SELECT * FROM subs WHERE user=?", (chat,))
+        show = lambda v: "-" if v is None else v
         for s in subs:
             srcs = run("SELECT raw_link FROM sub_sources WHERE sub_id=?", (s["id"],))
             src_txt = ", ".join(r["raw_link"] for r in srcs) if srcs else "barcha kanallar"
@@ -477,25 +526,27 @@ def private(m):
                 types.InlineKeyboardButton("🗑 O'chirish", callback_data=f"del:{s['id']}"),
             )
             klabel = KIND_LABELS.get(s["kind"], s["kind"])
-            info = (f"{klabel} | {s['title'] or 'Hammasi'} | narx {s['pmin'] or '-'}…{s['pmax'] or '-'} {s['cur'] or ''}"
-                    f" | yil {s['ymin'] or '-'}…{s['ymax'] or '-'} | {s['district'] or 'barcha hudud'}\n"
+            info = (f"{klabel} | {s['title'] or 'Hammasi'} | narx {show(s['pmin'])}…{show(s['pmax'])} {s['cur'] or ''}"
+                    f" | yil {show(s['ymin'])}…{show(s['ymax'])} | {s['district'] or 'barcha hudud'}\n"
                     f"📡 Manbalar: {src_txt}")
-            bot.send_message(chat, info, reply_markup=kb)
-        return None if subs else bot.send_message(chat, "So'rov yo'q.")
+            bot.send_message(chat, info[:4000], reply_markup=kb)
+        return None if subs else bot.send_message(chat, "So'rov yo'q.", reply_markup=menu(chat))
     st = states.get(chat)
     if not st:
         return start(m)
     if st.get("mode") == "add_admin":
-[1/1/2027 8:12 PM] Alisher Aka: states.pop(chat, None)
+        states.pop(chat, None)
         if chat not in SUPER_ADMINS:
             return bot.send_message(chat, "Ruxsat yo'q.", reply_markup=menu(chat))
-        uid = None
         if getattr(m, "forward_from", None):
             uid = m.forward_from.id
+        elif getattr(m, "forward_date", None):
+            # Forward yashirilgan: matndagi raqamni ID deb olmaymiz
+            uid = None
         else:
-            uid = to_int(text)
+            uid = int(text) if re.fullmatch(r"\d{5,15}", text) else None
         if not uid:
-            return bot.send_message(chat, "Noto'g'ri ID. Faqat raqamli Telegram ID yuboring.", reply_markup=admin_kb())
+            return bot.send_message(chat, "ID aniqlanmadi. Faqat raqamli Telegram ID yuboring.", reply_markup=admin_kb())
         if uid in SUPER_ADMINS:
             return bot.send_message(chat, "Bu foydalanuvchi allaqachon bosh admin.", reply_markup=admin_kb())
         run("INSERT OR REPLACE INTO admins(user_id, added_by) VALUES(?, ?)", (uid, chat))
@@ -521,8 +572,10 @@ def private(m):
         if not m.photo:
             return bot.send_message(chat, "Iltimos, rasm yuboring.")
         value = m.photo[-1].file_id
+    elif not text:
+        return bot.send_message(chat, "Matn yozing.")
     elif key == "cur":
-        value = {"So'm": "UZS", "Dollar": "USD"}.get(text)
+[1/1/2027 8:26 PM] Alisher Aka: value = {"So'm": "UZS", "Dollar": "USD"}.get(text)
         if not value:
             return bot.send_message(chat, "So'm yoki Dollar tugmasini bosing.")
     elif key == "region":
@@ -538,17 +591,26 @@ def private(m):
         value = None if skip else text[:100]
     elif key == "sources":
         value = [] if skip else parse_sources_list(text)
+        if not skip and not value:
+            return bot.send_message(chat, "Havola noto'g'ri. Masalan: @kanal yoki https://t.me/kanal (yoki -)")
     elif skip:
         value = None
-    elif key in ("price", "pmin", "pmax", "year", "ymin", "ymax"):
-        value = to_int(text)
+    elif key in ("price", "pmin", "pmax"):
+        value = read_amount(text)
         if value is None:
-            return bot.send_message(chat, "Faqat raqam yozing. Masalan: 40000000")
+            return bot.send_message(chat, "Narxni raqamda yozing. Masalan: 40000000 yoki 40 mln")
+    elif key in ("year", "ymin", "ymax"):
+        value = to_int(text)
+        if value is None or not 1900 <= value <= 2100:
+            return bot.send_message(chat, "Yilni to'g'ri yozing. Masalan: 2020")
     else:
-        if not text:
-            return bot.send_message(chat, "Matn yozing.")
         value = text[:150]
-    st["data"][key] = value
+    data = st["data"]
+    if key == "pmax" and value is not None and data.get("pmin") is not None and value < data["pmin"]:
+        return bot.send_message(chat, "Eng yuqori narx eng kam narxdan kichik bo'lmasin.")
+    if key == "ymax" and value is not None and data.get("ymin") is not None and value < data["ymin"]:
+        return bot.send_message(chat, "Bu yil boshlang'ich yildan kichik bo'lmasin.")
+    data[key] = value
     st["i"] += 1
     if st["i"] < len(st["q"]):
         return ask(chat)
@@ -571,12 +633,15 @@ def finish(chat, st):
         parts += [f"{v}: {d[k]}" for k, v in labels.items() if k in d]
         body = "\n".join(parts)
         h = make_hash(kind, body, d["price"])
+        duplicate = "⚠️ Bunday e'lon allaqachon mavjud (dublikat)."
         if is_duplicate(h):
-            return bot.send_message(chat, "⚠️ Bunday e'lon allaqachon mavjud (dublikat).",
-[1/1/2027 8:12 PM] Alisher Aka: reply_markup=menu(chat))
-        ad = run("INSERT INTO ads(kind,title,price,cur,year,district,body,photo,user,ok,hash) "
-                 "VALUES(?,?,?,?,?,?,?,?,?,0,?)", (kind, d["title"], d["price"], d["cur"],
-                 d.get("year"), loc, body, d["photo"], chat, h))
+            return bot.send_message(chat, duplicate, reply_markup=menu(chat))
+        try:
+            ad = run("INSERT INTO ads(kind,title,price,cur,year,district,body,photo,user,ok,hash) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,0,?)", (kind, d["title"], d["price"], d["cur"],
+                     d.get("year"), loc, body, d["photo"], chat, h))
+        except sqlite3.IntegrityError:
+            return bot.send_message(chat, duplicate, reply_markup=menu(chat))
         for admin_id in all_admins():
             try:
                 bot.send_photo(admin_id, d["photo"], caption=body[:1024], reply_markup=approval(ad))
@@ -589,7 +654,7 @@ def finish(chat, st):
     if st["mode"] == "want":
         sub_id = run("INSERT INTO subs(user,kind,title,cur,pmin,pmax,ymin,ymax,district) "
                      "VALUES(?,?,?,?,?,?,?,?,?)", (chat, kind, s["title"], s["cur"], s["pmin"],
-                     s["pmax"], s["ymin"], s["ymax"], s["district"]))
+[1/1/2027 8:26 PM] Alisher Aka: s["pmax"], s["ymin"], s["ymax"], s["district"]))
         sources = d.get("sources") or []
         if sources:
             save_sub_sources(sub_id, sources)
@@ -600,41 +665,60 @@ def finish(chat, st):
     bot.send_message(chat, f"Topildi: {len(found)} ta" if found else "Hozircha mos e'lon yo'q.",
                      reply_markup=menu(chat))
     for ad in found:
-        send_ad(chat, ad)
+        try:
+            send_ad(chat, ad)
+        except Exception as exc:
+            print("E'lon yuborilmadi:", exc, flush=True)
 
 
 @bot.callback_query_handler(func=lambda c: True)
 def callback(c):
-    action, num = c.data.split(":", 1)
+    action, _, num = (c.data or "").partition(":")
+    if not num.isdigit():
+        return bot.answer_callback_query(c.id, "Noto'g'ri tugma")
+    num = int(num)
+    user = c.from_user.id
     if action == "del":
         run("DELETE FROM sub_sources WHERE sub_id=? AND EXISTS(SELECT 1 FROM subs WHERE id=? AND user=?)",
-            (num, num, c.from_user.id))
-        run("DELETE FROM subs WHERE id=? AND user=?", (num, c.from_user.id))
-        return bot.answer_callback_query(c.id, "O'chirildi")
+            (num, num, user))
+        run("DELETE FROM subs WHERE id=? AND user=?", (num, user))
+        bot.answer_callback_query(c.id, "O'chirildi")
+        return bot.edit_message_text("🗑 So'rov o'chirildi.", c.message.chat.id, c.message.message_id)
     if action == "addsrc":
-        sub = run("SELECT id FROM subs WHERE id=? AND user=?", (num, c.from_user.id))
-        if not sub:
+        if not run("SELECT id FROM subs WHERE id=? AND user=?", (num, user)):
             return bot.answer_callback_query(c.id, "So'rov topilmadi")
-        states[c.message.chat.id] = {"mode": "add_sources", "sub_id": int(num)}
+        states[c.message.chat.id] = {"mode": "add_sources", "sub_id": num}
         bot.answer_callback_query(c.id, "Havolalarni yuboring")
         return bot.send_message(c.message.chat.id,
                                 "Qo'shmoqchi bo'lgan kanal/guruh havolalarini yuboring (masalan: https://t.me/kanal1, @kanal2):",
                                 reply_markup=keyboard([CANCEL]))
     if action == "deladm":
-        if c.from_user.id not in SUPER_ADMINS:
+        if user not in SUPER_ADMINS:
             return bot.answer_callback_query(c.id, "Faqat bosh admin uchun")
         run("DELETE FROM admins WHERE user_id=?", (num,))
         bot.answer_callback_query(c.id, "O'chirildi")
         return bot.edit_message_text(f"🗑 O'chirildi: {num}", c.message.chat.id, c.message.message_id)
-    if c.from_user.id not in all_admins():
+    if action not in ("ok", "no"):
+        return bot.answer_callback_query(c.id)
+    if user not in all_admins():
         return bot.answer_callback_query(c.id, "Faqat admin uchun")
-    ad = run("SELECT * FROM ads WHERE id=? AND ok=0", (num,))
-    if not ad:
+    rows = run("SELECT * FROM ads WHERE id=? AND ok=0", (num,))
+    if not rows:
         return bot.answer_callback_query(c.id, "Allaqachon ko'rilgan")
-    run("UPDATE ads SET ok=? WHERE id=?", (1 if action == "ok" else -1, num))
-    bot.answer_callback_query(c.id, "Bajarildi")
     if action == "ok":
-        notify(int(num))
+        run("UPDATE ads SET ok=1 WHERE id=?", (num,))
+    else:
+        # Rad etilgan e'lonni tuzatib qayta yuborish mumkin bo'lsin
+        run("UPDATE ads SET ok=-1, hash=NULL WHERE id=?", (num,))
+    bot.answer_callback_query(c.id, "Bajarildi")
+    try:
+        bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
+        bot.send_message(rows[0]["user"], "✅ E'loningiz tasdiqlandi." if action == "ok"
+                         else "❌ E'loningiz rad etildi.")
+    except Exception as exc:
+        print("Natija yuborilmadi:", exc, flush=True)
+    if action == "ok":
+        notify(num)
 
 
 def from_chat(m):
@@ -643,21 +727,23 @@ def from_chat(m):
     price, cur = parse_price(text)
     t = norm(text)
     wanted = any(s["title"] and norm(s["title"]) in t for s in run("SELECT title FROM subs"))
-[1/1/2027 8:12 PM] Alisher Aka: if price is None and not wanted and not m.photo:
+    if price is None and not wanted and not m.photo:
         return
     kind = detect_kind(text)
-    h = make_hash(kind, text, price)
+    photo = m.photo[-1].file_id if m.photo else None
+[1/1/2027 8:26 PM] Alisher Aka: # Matnsiz rasmlar bir-birining dublikati bo'lib qolmasin
+    unique = text or (m.photo[-1].file_unique_id if m.photo else f"{m.chat.id}:{m.message_id}")
+    h = make_hash(kind, unique, price)
     if is_duplicate(h):
         return
     link = make_link(m.chat, m.message_id)
-    photo = m.photo[-1].file_id if m.photo else None
     try:
         ad = run("INSERT INTO ads(kind,title,price,cur,year,district,body,photo,chat,msg,link,user,ok,hash) "
                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?)", (kind, "", price, cur,
                  parse_year(text), "", text, photo, m.chat.id, m.message_id, link, 0, h))
-        notify(ad)
     except sqlite3.IntegrityError:
-        pass
+        return
+    notify(ad)
 
 
 bot.channel_post_handler(content_types=["text", "photo", "video"])(from_chat)
@@ -675,6 +761,7 @@ def home():
 def run_polling():
     while True:
         try:
+            bot.remove_webhook()  # eski webhook polling'ga xalaqit bermasin
             bot.infinity_polling(skip_pending=True, timeout=25, long_polling_timeout=15,
                                  allowed_updates=["message", "channel_post", "callback_query"])
         except Exception as exc:
