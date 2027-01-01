@@ -1,4 +1,4 @@
-[1/1/2027 8:12 PM] Alisher Aka: import os, re, html, time, sqlite3, threading, hashlib
+ import os, re, html, time, sqlite3, threading, hashlib
 import telebot
 from telebot import types
 from flask import Flask
